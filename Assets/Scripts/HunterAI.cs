@@ -5,6 +5,99 @@ using System.Collections.Generic;
 [RequireComponent(typeof(Rigidbody2D))]
 public class HunterAI : MonoBehaviour
 {
+    // Conditions fail to let a selector try its next branch; actions succeed after choosing steering.
+    // Running is available for future actions that need to span multiple frames.
+    private enum BehaviorStatus
+    {
+        Success,
+        Failure,
+        Running
+    }
+
+    private abstract class BehaviorNode
+    {
+        public abstract BehaviorStatus Tick();
+    }
+
+    // A selector tries children in order and stops at the first one that does not fail.
+    private sealed class SelectorNode : BehaviorNode
+    {
+        private readonly BehaviorNode[] children;
+
+        public SelectorNode(params BehaviorNode[] children)
+        {
+            this.children = children;
+        }
+
+        public override BehaviorStatus Tick()
+        {
+            foreach (BehaviorNode child in children)
+            {
+                BehaviorStatus status = child.Tick();
+                if (status != BehaviorStatus.Failure)
+                    return status;
+            }
+
+            return BehaviorStatus.Failure;
+        }
+    }
+
+    // A sequence runs children in order and fails as soon as one child fails.
+    private sealed class SequenceNode : BehaviorNode
+    {
+        private readonly BehaviorNode[] children;
+
+        public SequenceNode(params BehaviorNode[] children)
+        {
+            this.children = children;
+        }
+
+        public override BehaviorStatus Tick()
+        {
+            foreach (BehaviorNode child in children)
+            {
+                BehaviorStatus status = child.Tick();
+                if (status != BehaviorStatus.Success)
+                    return status;
+            }
+
+            return BehaviorStatus.Success;
+        }
+    }
+
+    // A condition maps a true/false check to Success/Failure for use in a sequence.
+    private sealed class ConditionNode : BehaviorNode
+    {
+        private readonly System.Func<bool> condition;
+
+        public ConditionNode(System.Func<bool> condition)
+        {
+            this.condition = condition;
+        }
+
+        public override BehaviorStatus Tick()
+        {
+            return condition() ? BehaviorStatus.Success : BehaviorStatus.Failure;
+        }
+    }
+
+    // An action leaf performs one existing behavior and completes in the current frame.
+    private sealed class ActionNode : BehaviorNode
+    {
+        private readonly System.Action action;
+
+        public ActionNode(System.Action action)
+        {
+            this.action = action;
+        }
+
+        public override BehaviorStatus Tick()
+        {
+            action();
+            return BehaviorStatus.Success;
+        }
+    }
+
     [SerializeField] private float maxSpeed = 4f;
     [SerializeField] private Transform player;
     [SerializeField] private float maxSteeringForce = 8f;
@@ -38,6 +131,9 @@ public class HunterAI : MonoBehaviour
     [SerializeField] private float attackCooldown = 1f;
     [SerializeField] private UnityEvent onAttack;
     private float nextAttackTime;
+    private BehaviorNode behaviorTree;
+    private float currentPlayerDistance;
+    private Vector2 currentSteering;
 
 
     // A* route state: path nodes are followed in order, then the hunter arrives at pathGoal.
@@ -79,6 +175,7 @@ public class HunterAI : MonoBehaviour
         if (pathfinder == null) Debug.LogWarning("HunterAI could not find a Pathfinding component on the GridManager.", this);
         
         ChooseWanderDirection();
+        BuildBehaviorTree();
     }
 
     
@@ -125,44 +222,66 @@ public class HunterAI : MonoBehaviour
 
     private void Update()
     {
-        float playerDistance = player != null
+        // Refresh the values read by the tree, select one behavior, then apply its steering once.
+        currentPlayerDistance = player != null
             ? Vector2.Distance(rb.position, (Vector2)player.position)
             : float.PositiveInfinity;
 
-        Vector2 steering;
-
-        if (player != null && playerDistance <= detectionRadius)
-        {
-            if (playerDistance <= attackRange)
-            {
-                TryAttackPlayer();
-                steering = -velocity;
-            }
-            else
-            {
-                if (Time.time >= nextPathRefreshTime)
-                    FindPathToPlayer();
-
-                steering = FollowPath();
-            }
-        }
-        else
-        {
-            if (Time.time >= nextWanderDirectionTime)
-                ChooseWanderDirection();
-
-            Vector2 desiredVelocity = wanderDirection * maxSpeed;
-            steering = desiredVelocity - velocity;
-
-            Vector2 avoidanceSteering = Avoidance();
-            if (avoidanceSteering != Vector2.zero)
-                steering += avoidanceSteering;
-        }
-
-        ApplySteering(steering);
+        behaviorTree.Tick();
+        ApplySteering(currentSteering);
     }
 
-        
+    private void BuildBehaviorTree()
+    {
+        // Priority order: attack in range, pursue when detected, otherwise wander.
+        // The attack condition also checks detection range to preserve the original decision logic.
+        behaviorTree = new SelectorNode(
+            new SequenceNode(
+                new ConditionNode(IsPlayerInAttackRange),
+                new ActionNode(AttackPlayer)),
+            new SequenceNode(
+                new ConditionNode(IsPlayerInDetectionRange),
+                new ActionNode(PursuePlayer)),
+            new ActionNode(WanderAndAvoidObstacles));
+    }
+
+    private bool IsPlayerInDetectionRange()
+    {
+        return player != null && currentPlayerDistance <= detectionRadius;
+    }
+
+    private bool IsPlayerInAttackRange()
+    {
+        return IsPlayerInDetectionRange() && currentPlayerDistance <= attackRange;
+    }
+
+    private void AttackPlayer()
+    {
+        // Attack cooldown/event handling stays in the existing method; braking is unchanged.
+        TryAttackPlayer();
+        currentSteering = -velocity;
+    }
+
+    private void PursuePlayer()
+    {
+        if (Time.time >= nextPathRefreshTime)
+            FindPathToPlayer();
+
+        currentSteering = FollowPath();
+    }
+
+    private void WanderAndAvoidObstacles()
+    {
+        if (Time.time >= nextWanderDirectionTime)
+            ChooseWanderDirection();
+
+        Vector2 desiredVelocity = wanderDirection * maxSpeed;
+        currentSteering = desiredVelocity - velocity;
+
+        Vector2 avoidanceSteering = Avoidance();
+        if (avoidanceSteering != Vector2.zero)
+            currentSteering += avoidanceSteering;
+    }
 
     private void TryAttackPlayer()
     {
